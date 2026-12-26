@@ -32,6 +32,8 @@
 
 String input_string="";
 String last_datastr="";
+uint32_t input_frames = 0;
+uint32_t last_input_ms = 0;
 
 bool input_get(JsonDocument &data)
 {
@@ -96,6 +98,8 @@ bool input_get(JsonDocument &data)
 
   // Append some system info
   if(gotData) {
+    ++input_frames;
+    last_input_ms = millis();
     data[F("freeram")] = ESPAL.getFreeHeap();
     data[F("srssi")] = WiFi.RSSI();
     data[F("psent")] = packets_sent;

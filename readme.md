@@ -80,10 +80,13 @@ On future boots EmonESP will automatically connect to this network.
 
 *Note: on some networks it's possible to browse to the EmonESP using hostname [http://emonesp](http://emonesp) or on windows [http://emonesp.local](http://emonesp.local)*
 
-**If re-connection fails (e.g. network cannot be found) the EmonESP will automatically revert back to WiFi AP mode after a short while to allow a new network to be re-configued if required. Re-connection to existing network will be attempted every 5min.**
+Configured stations retry indefinitely after an outage. A change submitted through
+`/savenetwork` is tried in RAM first. The device returns to the previous settings
+if it cannot join the requested SSID and obtain an IP within 60 seconds.
 
-*Holding the `boot` button at startup (for about 10's) will force AP mode. This is useful when trying to connect the unit to a new WiFi network.*
-
+**Setup on a running HUZZAH:** hold the physical button for 5–7 seconds and release.
+Holding it for 10 seconds can erase settings. Holding GPIO0 during power-on or reset
+selects the serial bootloader. The temporary setup network is open.
 
 ![Wifi setup](docs/wifi.png)
 
@@ -123,9 +126,9 @@ EmonESP can post data to an MQTT server. Each data key:pair value will be publis
 
 ## 5. Admin (Authentication)
 
-HTTP Authentication (highly recomended) can be enabled by saving admin config by default username and password
+Set a username and password in Admin to enable web authentication.
 
-**HTTP authentication is required for all HTTP requests including input API**
+Enable the web login before use on a trusted network. HTTP traffic is unencrypted.
 
 ![admin setup](docs/admin.png)
 
@@ -137,7 +140,9 @@ Displays free system memory and firmware version
 
 ## OTA Firmware Update
 
-TBC
+Read [Wi-Fi recovery and OTA checks](docs/wifi-recovery.md) before uploading.
+The 4 MB gateway uses HTTP `/upload`. The first update still runs the old
+uploader. There is no automatic firmware rollback.
 
 ## HTTP API Examples
 

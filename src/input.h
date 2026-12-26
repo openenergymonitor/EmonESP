@@ -33,6 +33,8 @@
 // Support for reading input
 // -------------------------------------------------------------------
 
+extern uint32_t input_frames;
+extern uint32_t last_input_ms;
 extern String last_datastr;
 extern String input_string;
 
