@@ -25,7 +25,15 @@
 
 #include "emonesp.h"
 #include "wifi.h"
+#include "wifi_policy.h"
+#include "wifi_trial.h"
+#include "button_policy.h"
+extern "C" {
+#include <user_interface.h>
+}
 #include "app_config.h"
+#include "web_server.h"
+#include "web_scan.h"
 #include <ESP8266WiFi.h>              // Connect to Wifi
 #include <ESP8266mDNS.h>              // Resolve URL for update server etc.
 #include <DNSServer.h>                // Required for captive portal
@@ -44,9 +52,86 @@ int apClients = 0;
 String connected_network = "";
 String ipaddress = "";
 
-int client_disconnects = 0;
-bool client_retry = false;
-unsigned long client_retry_time = 0;
+// The SDK owns one shared scan buffer. Never overlap it with the web UI.
+static bool roamingScan = false;
+static WifiPolicy policy;
+static WifiTrial trial;
+static bool restartPending = false;
+// Mode switches can fail. Retry based on the requested mode, even from WIFI_OFF.
+static bool stationRequested = false;
+static bool seenIP = false;
+uint32_t wifi_reconnects = 0;
+uint8_t wifi_last_reason = 0;
+
+bool wifi_stage_credentials(const String& ssid, const String& pass) {
+  if (web_update_busy()) return false;
+  // ConfigJson masks an unchanged password in the web form.
+  const bool masked = pass == F("_DUMMY_PASSWORD") || pass == F("___DUMMY_PASSWORD___");
+  if (masked && !epass.length()) return false;
+  const String& key = masked ? epass : pass;
+  return trial.stage(ssid.c_str(), ssid.length(), key.c_str(), key.length());
+}
+
+bool wifi_busy_for_upload() {
+  return roamingScan || trial.state != WifiTrial::Empty;
+}
+
+bool wifi_web_scan_allowed() {
+  return !wifi_busy_for_upload() && !web_update_busy() &&
+         (!stationRequested || (wifi_mode_is_sta_only() && WiFi.isConnected()));
+}
+
+// The SDK owns the linked list only during this callback. Keep one BSSID,
+// never a second copy of the results. Reassociate later in the main loop.
+static uint8_t activeBssid[6];
+uint32_t wifi_uptime = 0;
+
+void wifi_bssid(char *out) {
+  snprintf_P(out, 18, PSTR("%02X:%02X:%02X:%02X:%02X:%02X"),
+             activeBssid[0], activeBssid[1], activeBssid[2],
+             activeBssid[3], activeBssid[4], activeBssid[5]);
+}
+
+static uint8_t scanSsid[33];
+static uint32_t scanStarted;
+static WifiCandidate candidate;
+static bool ready = false;
+
+static void scanDone(void *result, STATUS status) {
+  if (!roamingScan) return;
+  if (status == OK) {
+    for (auto *ap = static_cast<bss_info *>(result); ap; ap = STAILQ_NEXT(ap, next)) {
+      if (ap->authmode != AUTH_WPA2_PSK && ap->authmode != AUTH_WPA_WPA2_PSK) continue;
+      candidate.consider(activeBssid, esid.c_str(), esid.length(),
+                         ap->bssid, ap->ssid, ap->ssid_len, ap->rssi);
+    }
+  }
+  ready = true;
+}
+
+static void startScan(uint32_t now) {
+  if (!epass.length() || esid.length() > 32) return;
+  memcpy(scanSsid, esid.c_str(), esid.length() + 1);
+  scan_config config = {};
+  config.ssid = scanSsid;
+  config.channel = 0; // All channels allowed by the radio's regulatory domain.
+  candidate = WifiCandidate();
+  ready = false;
+  scanStarted = now;
+  roamingScan = true;
+  if (!wifi_station_scan(&config, scanDone)) roamingScan = false;
+}
+
+static void finishScan(uint32_t now, bool eligible) {
+  if (!ready && now - scanStarted < 15000UL) return;
+  roamingScan = false;
+  if (ready && eligible && WiFi.isConnected() &&
+      WifiPolicy::improves(WiFi.RSSI(), candidate.level)) {
+    // Target this AP only for this attempt. Ordinary retries clear the BSSID.
+    WiFi.disconnect(false);
+    WiFi.begin(esid.c_str(), epass.c_str(), 0, candidate.id);
+  }
+}
 
 #ifdef WIFI_LED
 #ifndef WIFI_LED_ON_STATE
@@ -66,7 +151,7 @@ unsigned long client_retry_time = 0;
 #endif
 
 int wifiLedState = !WIFI_LED_ON_STATE;
-unsigned long wifiLedTimeOut = millis();
+uint32_t lastLedChange = 0;
 #endif
 
 #ifndef WIFI_BUTTON
@@ -81,13 +166,29 @@ unsigned long wifiLedTimeOut = millis();
 #define WIFI_BUTTON_FACTORY_RESET_TIMEOUT   (10 * 1000)
 #endif
 
-#ifndef WIFI_CLIENT_RETRY_TIMEOUT
-#define WIFI_CLIENT_RETRY_TIMEOUT (5 * 60 * 1000)
-#endif
+static ButtonPolicy buttonPolicy;
+static bool shortPress = false;
 
-int wifiButtonState = HIGH;
-unsigned long wifiButtonTimeOut = millis();
-bool apMessage = false;
+void wifi_led_write(int level) {
+#if WIFI_BUTTON == WIFI_LED
+  // The button grounds this line. Never drive it high against a closed switch.
+  if (level == HIGH) {
+    pinMode(WIFI_LED, INPUT_PULLUP);
+  } else {
+    digitalWrite(WIFI_LED, LOW);
+    pinMode(WIFI_LED, OUTPUT_OPEN_DRAIN);
+  }
+#else
+  pinMode(WIFI_LED, OUTPUT);
+  digitalWrite(WIFI_LED, level);
+#endif
+}
+
+bool wifi_take_button_press() {
+  const bool pending = shortPress;
+  shortPress = false;
+  return pending;
+}
 
 // -------------------------------------------------------------------
 // Start Access Point
@@ -95,6 +196,10 @@ bool apMessage = false;
 // -------------------------------------------------------------------
 void
 startAP() {
+  stationRequested = false;
+  restartPending = false;
+  trial = WifiTrial();
+  roamingScan = false;
   DBUGLN("Starting AP");
 
   if (wifi_mode_is_sta()) {
@@ -127,41 +232,35 @@ startAP() {
 // -------------------------------------------------------------------
 // Start Client, attempt to connect to Wifi network
 // -------------------------------------------------------------------
-void
-startClient()
+static void connectStation()
 {
+  if (!WiFi.mode(WIFI_STA)) return;
+  const bool trying = trial.state == WifiTrial::Trying;
+  const char *ssid = trying ? trial.ssid : esid.c_str();
+  const char *pass = trying ? trial.pass : epass.c_str();
   DEBUG.print(F("Connecting to SSID: "));
-  DEBUG.println(esid.c_str());
-  //DEBUG.print(F(" PSK:"));
-  //DEBUG.println(epass.c_str());
-  
-  client_disconnects = 0;
-
-  WiFi.begin(esid.c_str(), epass.c_str());
+  DEBUG.println(ssid);
+  WiFi.begin(ssid, pass);
   WiFi.hostname(node_name.c_str());
-  WiFi.enableSTA(true);
 }
 
 static void wifi_start()
 {
-  // 1) If no network configured start up access point
-  DBUGVAR(esid);
-  if (esid == 0 || esid == "")
-  {
+  if (!esid.length() && trial.state != WifiTrial::Trying) {
     startAP();
-  }
-  // 2) else try and connect to the configured network
-  else 
-  {
-    startClient();
+  } else {
+    stationRequested = true;
+    policy.transition(millis(), false);
+    connectStation();
   }
 }
 
 void wifi_onStationModeGotIP(const WiFiEventStationModeGotIP &event)
 {
+  trial.acquiredIP(millis());
   #ifdef WIFI_LED
     wifiLedState = WIFI_LED_ON_STATE;
-    digitalWrite(WIFI_LED, wifiLedState);
+    wifi_led_write(wifiLedState);
   #endif
 
   IPAddress myAddress = WiFi.localIP();
@@ -172,11 +271,11 @@ void wifi_onStationModeGotIP(const WiFiEventStationModeGotIP &event)
   DEBUG.println(tmpStr);
 
   // Copy the connected network and ipaddress to global strings for use in status request
-  connected_network = esid;
+  connected_network = WiFi.SSID();
 
   // Clear any error state
-  client_disconnects = 0;
-  client_retry = false;
+  if (seenIP) ++wifi_reconnects;
+  seenIP = true;
 
   if (MDNS.begin(node_name.c_str())) {
     MDNS.addService("http", "tcp", 80);
@@ -223,7 +322,9 @@ void wifi_onStationModeDisconnected(const WiFiEventStationModeDisconnected &even
   WIFI_DISCONNECT_REASON_HANDSHAKE_TIMEOUT == event.reason ? F("WIFI_DISCONNECT_REASON_HANDSHAKE_TIMEOUT") :
   F("UNKNOWN"));
 
-  client_disconnects++;
+  roamingScan = false;
+  trial.connected(nullptr);
+  wifi_last_reason = event.reason;
 
   MDNS.end();
 }
@@ -231,10 +332,12 @@ void wifi_onStationModeDisconnected(const WiFiEventStationModeDisconnected &even
 void
 wifi_setup() {
 #ifdef WIFI_LED
-  pinMode(WIFI_LED, OUTPUT);
-  digitalWrite(WIFI_LED, wifiLedState);
+  wifi_led_write(wifiLedState);
 #endif
 
+#if WIFI_BUTTON != WIFI_LED
+  pinMode(WIFI_BUTTON, INPUT_PULLUP);
+#endif
   randomSeed(analogRead(0));
 
   // If we have an SSID configured at this point we have likely
@@ -249,7 +352,11 @@ wifi_setup() {
   WiFi.persistent(false);
   WiFi.mode(WIFI_OFF);
 
-  static auto _onStationModeConnected = WiFi.onStationModeConnected([](const WiFiEventStationModeConnected &event) { DBUGF("Connected to %s", event.ssid.c_str()); });
+  static auto _onStationModeConnected = WiFi.onStationModeConnected([](const WiFiEventStationModeConnected &event) {
+    trial.connected(event.ssid.c_str());
+    memcpy(activeBssid, event.bssid, sizeof(activeBssid));
+    DBUGF("Connected to %s", event.ssid.c_str());
+  });
   static auto _onStationModeGotIP = WiFi.onStationModeGotIP(wifi_onStationModeGotIP);
   static auto _onStationModeDisconnected = WiFi.onStationModeDisconnected(wifi_onStationModeDisconnected);
   static auto _onSoftAPModeStationConnected = WiFi.onSoftAPModeStationConnected([](const WiFiEventSoftAPModeStationConnected &event) {
@@ -267,80 +374,109 @@ void wifi_loop()
   Profile_Start(wifi_loop);
 
   bool isClient = wifi_mode_is_sta();
-  bool isClientOnly = wifi_mode_is_sta_only();
-//  bool isAp = wifi_mode_is_ap();
   bool isApOnly = wifi_mode_is_ap_only();
 
   if(isClient) {
     MDNS.update();
   }
 #ifdef WIFI_LED
-  if ((isApOnly || !WiFi.isConnected()) &&
-      millis() > wifiLedTimeOut)
-  {
-    wifiLedState = !wifiLedState;
-    digitalWrite(WIFI_LED, wifiLedState);
-
-    int ledTime = isApOnly ? (0 == apClients ? WIFI_LED_AP_TIME : WIFI_LED_AP_CONNECTED_TIME) : WIFI_LED_STA_CONNECTING_TIME;
-    wifiLedTimeOut = millis() + ledTime;
+  if (isApOnly || !WiFi.isConnected()) {
+    const uint32_t interval = isApOnly ?
+        (apClients ? WIFI_LED_AP_CONNECTED_TIME : WIFI_LED_AP_TIME) :
+        WIFI_LED_STA_CONNECTING_TIME;
+    const uint32_t tick = millis();
+    if (tick - lastLedChange >= interval) {
+      lastLedChange = tick;
+      wifiLedState = !wifiLedState;
+      wifi_led_write(wifiLedState);
+    }
   }
 #endif
 
+  // GPIO0 is multiplexed. Avoid pin changes and a settling delay on every pass.
+  static uint32_t lastButtonSample = 0;
+  if (millis() - lastButtonSample >= 10UL) {
+    lastButtonSample = millis();
 #if defined(WIFI_LED) && WIFI_BUTTON == WIFI_LED
-  digitalWrite(WIFI_BUTTON, HIGH);
-  pinMode(WIFI_BUTTON, INPUT_PULLUP);
+    pinMode(WIFI_BUTTON, INPUT_PULLUP);
+    delayMicroseconds(10); // Allow the shared LED line to rise through the pull-up.
 #endif
 
-  // Pressing the boot button for 5 seconds will turn on AP mode, 10 seconds will factory reset
-  int button = digitalRead(WIFI_BUTTON);
+    // Pressing the boot button for 5 seconds will turn on AP mode, 10 seconds will factory reset
+    int button = digitalRead(WIFI_BUTTON);
 
 #if defined(WIFI_LED) && WIFI_BUTTON == WIFI_LED
-  pinMode(WIFI_BUTTON, OUTPUT);
-  digitalWrite(WIFI_LED, wifiLedState);
+    wifi_led_write(wifiLedState);
 #endif
 
-  //DBUGF("%lu %d %d", millis() - wifiButtonTimeOut, button, wifiButtonState);
-  if(wifiButtonState != button)
-  {
-    wifiButtonState = button;
-    if(LOW == button) {
-      DBUGF("Button pressed");
-      wifiButtonTimeOut = millis();
-    } else {
-      DBUGF("Button released");
-      if(millis() > wifiButtonTimeOut + WIFI_BUTTON_AP_TIMEOUT) {
-        startAP();
+    switch (buttonPolicy.sample(millis(), button == WIFI_BUTTON_PRESSED_STATE,
+                                web_update_busy(), WIFI_BUTTON_AP_TIMEOUT,
+                                WIFI_BUTTON_FACTORY_RESET_TIMEOUT)) {
+      case ButtonPolicy::Toggle: shortPress = true; break;
+      case ButtonPolicy::Setup: startAP(); break;
+      case ButtonPolicy::Reset:
+        config_reset();
+        ESP.eraseConfig();
+        delay(50);
+        ESP.reset();
+        break;
+      default: break;
+    }
+  }
+
+  // Rate-limit work even when the main loop spins thousands of times per second.
+  static uint32_t lastTick = 0;
+  const uint32_t now = millis();
+  if (now - lastTick >= 1000UL) {
+    const uint32_t seconds = (now - lastTick) / 1000UL;
+    lastTick += seconds * 1000UL;
+    wifi_uptime += seconds;
+    web_scan_expire(now);
+    const bool running = !web_update_busy();
+    if (running && restartPending && !roamingScan && !web_scan_running()) {
+      restartPending = false;
+      wifi_disconnect();
+      trial.begin(millis());
+      wifi_start();
+      Profile_End(wifi_loop, 5);
+      return;
+    }
+    const bool online = wifi_mode_is_sta_only() && WiFi.isConnected();
+    if (running && trial.state == WifiTrial::Trying) {
+      // EEPROM writes must run in the main loop, never in the Wi-Fi callback.
+      switch (trial.result(now, online)) {
+        case WifiTrial::Commit:
+          config_save_wifi(trial.ssid, trial.pass);
+          trial = WifiTrial();
+          break;
+        case WifiTrial::Rollback: {
+          trial = WifiTrial();
+          wifi_disconnect();
+          wifi_start();
+          Profile_End(wifi_loop, 5);
+          return;
+        }
+        default: break;
       }
     }
-  }
-
-  if(LOW == wifiButtonState && millis() > wifiButtonTimeOut + WIFI_BUTTON_FACTORY_RESET_TIMEOUT)
-  {
-    delay(1000);
-
-    config_reset();
-    ESP.eraseConfig();
-
-    delay(50);
-    ESP.reset();
-  }
-
-  // Manage state while connecting
-  if(isClientOnly && !WiFi.isConnected())
-  {
-    // If we have failed to connect turn on the AP
-    if(client_disconnects > 2) {
-      startAP();
-      client_retry = true;
-      client_retry_time = millis() + WIFI_CLIENT_RETRY_TIMEOUT;
+    if (roamingScan) {
+      finishScan(now, running && stationRequested && online && trial.state == WifiTrial::Empty);
+    } else if (running && stationRequested && trial.state != WifiTrial::Staged &&
+               !web_scan_running()) {
+      bool due = online && policy.sampleDue(now);
+      bool available = due && trial.state == WifiTrial::Empty &&
+                       ESP.getFreeHeap() >= 16000 && ESP.getMaxFreeBlockSize() >= 4096;
+      switch (policy.tick(now, online, due ? WiFi.RSSI() : 0, available)) {
+        case WifiPolicy::Scan:
+          startScan(now);
+          break;
+        case WifiPolicy::Retry:
+          // Forget any previously selected BSSID, including one that disappeared.
+          connectStation();
+          break;
+        default: break;
+      }
     }
-  }
-
-  // Remain in AP mode for 5 Minutes before resetting
-  if(isApOnly && 0 == apClients && client_retry && millis() > client_retry_time) {
-    DEBUG.println(F("client re-try, resetting"));
-    delay(50);
-    ESP.reset();
   }
 
   dnsServer.processNextRequest(); // Captive portal DNS re-dierct
@@ -349,11 +485,13 @@ void wifi_loop()
 }
 
 void wifi_restart() {
-  wifi_disconnect();
-  wifi_start();
+  // A manual setup request may have cancelled the deferred credential change.
+  restartPending = trial.state == WifiTrial::Staged;
 }
 
 void wifi_disconnect() {
+  stationRequested = false;
+  roamingScan = false;
   wifi_turn_off_ap();
   if (wifi_mode_is_sta()) {
     WiFi.disconnect(true);

@@ -68,13 +68,13 @@ void auth_request() {
         if (stringpart==2) {
             mqtt_auth_transfer_flag = 2;
             config_save_mqtt(true, mqtt_server.c_str(), mqtt_port, mqtt_basetopic, "", mqtt_username, mqtt_password);
-            DEBUG.println(F("MQTT Settings:")); DEBUG.println(result);
+            DEBUG.println(F("MQTT settings saved"));
         }
         
         if (stringpart==3) {
             mqtt_auth_transfer_flag = 2;
             config_save_mqtt(true, mqtt_server.c_str() ,mqtt_portnum.toInt(), mqtt_basetopic, "", mqtt_username, mqtt_password);
-            DEBUG.println(F("MQTT Settings:")); DEBUG.println(result);
+            DEBUG.println(F("MQTT settings saved"));
         }
     }
 
@@ -92,11 +92,9 @@ void auth_loop() {
   {
     // receive incoming UDP packets
     DBUGF("Received %d bytes from %s, port %d", packetSize, Udp.remoteIP().toString().c_str(), Udp.remotePort());
-    int len = Udp.read(incomingPacket, 255);
-    if (len > 0)
-    {
-      incomingPacket[len] = 0;
-    }
+    int len = Udp.read(incomingPacket, sizeof(incomingPacket) - 1);
+    if (len <= 0) return;
+    incomingPacket[len] = 0;
     DBUGF("UDP packet contents: %s", incomingPacket);
 
     if (strcmp(incomingPacket,"emonpi.local")==0) {

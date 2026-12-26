@@ -26,6 +26,8 @@
 #include "emonesp.h"
 #include "wifi.h"
 #include "mqtt.h"
+#include "retry_timer.h"
+#include "mqtt_payload.h"
 #include "app_config.h"
 
 #include "espal.h"
@@ -33,12 +35,13 @@
 #include <Arduino.h>
 #include <PubSubClient.h>             // MQTT https://github.com/knolleary/pubsubclient PlatformIO lib: 89
 #include <WiFiClient.h>
+#include <ESP8266WiFi.h>
 
 WiFiClient espClient;                 // Create client for MQTT
 PubSubClient mqttclient(espClient);   // Create client for MQTT
 
-static long nextMqttReconnectAttempt = 0;
-static unsigned long mqttRestartTime = 0;
+static RetryTimer mqttRetry;
+static bool restartRequested = false;
 
 int clientTimeout = 0;
 int i = 0;
@@ -52,11 +55,11 @@ int i = 0;
 // -------------------------------------------------------------------
 static void mqtt_msg_callback(char *topic, byte *payload, unsigned int length) {
   
-  String topicstr = String(topic);
-  String payloadstr = String((char *)payload);
-  payloadstr = payloadstr.substring(0,length);
-  
-  DBUGF("Message arrived topic:[%s] payload: [%s]", topic, payload);
+  char command[MQTT_MAX_PACKET_SIZE + 1];
+  if (!copyCommand(command, payload, length)) return;
+  String topicstr(topic);
+  String payloadstr(command);
+  DBUGF("Message arrived topic:[%s] bytes: %u", topic, length);
 
   // --------------------------------------------------------------------------
   // State 
@@ -146,12 +149,23 @@ bool mqtt_connect()
   DEBUG.println(mqtt_server.c_str());
   
   String strID = String(ESP.getChipId());
+  if (!connectFits(MQTT_MAX_PACKET_SIZE, strID.length(), mqtt_user.length(),
+                   mqtt_pass.length(), MQTT_VERSION == MQTT_VERSION_3_1)) {
+    DEBUG.println(F("MQTT CONNECT exceeds packet capacity"));
+    return false;
+  }
   if (mqttclient.connect(strID.c_str(), mqtt_user.c_str(), mqtt_pass.c_str())) {  // Attempt to connect
     DEBUG.println(F("MQTT connected"));
     mqtt_publish("describe", node_type);
     
-    String subscribe_topic = mqtt_topic + "/" + node_name + "/in/#";
-    mqttclient.subscribe(subscribe_topic.c_str());
+    char topic[MQTT_MAX_PACKET_SIZE];
+    int length = snprintf_P(topic, sizeof(topic), PSTR("%s/%s/in/#"),
+                            mqtt_topic.c_str(), node_name.c_str());
+    if (length <= 0 || !subscribeFits(sizeof(topic), length)) {
+      DEBUG.println(F("MQTT SUBSCRIBE exceeds packet capacity"));
+    } else if (!mqttclient.subscribe(topic)) {
+      DEBUG.println(F("MQTT SUBSCRIBE failed"));
+    }
     
   } else {
     DEBUG.print(F("MQTT failed: "));
@@ -207,6 +221,50 @@ void mqtt_publish(JsonDocument &data)
 // -------------------------------------------------------------------
 // MQTT state management
 //
+// One reading per loop pass during a report, no heap-built topic strings.
+static void wifiReport() {
+  static uint32_t last = 0;
+  static uint8_t field = 0;
+  const uint32_t now = millis();
+  if (!field && now - last < 60000UL) return;
+  if (!field) last = now;
+  char topic[96], value[18];
+  PGM_P key;
+  switch (field) {
+    case 0:
+      key = PSTR("rssi");
+      ltoa(WiFi.RSSI(), value, 10);
+      break;
+    case 1:
+      key = PSTR("bssid");
+      wifi_bssid(value);
+      break;
+    case 2:
+      key = PSTR("channel");
+      ultoa(WiFi.channel(), value, 10);
+      break;
+    case 3:
+      key = PSTR("reconnects");
+      ultoa(wifi_reconnects, value, 10);
+      break;
+    case 4:
+      key = PSTR("uptime");
+      ultoa(wifi_uptime, value, 10);
+      break;
+    default:
+      key = PSTR("disconnect_reason");
+      ultoa(wifi_last_reason, value, 10);
+      break;
+  }
+  field = (field + 1) % 6;
+  size_t prefix = mqtt_topic.length();
+  if (prefix + 6 + strlen_P(key) >= sizeof(topic)) return;
+  memcpy(topic, mqtt_topic.c_str(), prefix);
+  strcpy_P(topic + prefix, PSTR("/wifi/"));
+  strcpy_P(topic + prefix + 6, key);
+  mqttclient.publish(topic, value);
+}
+
 // Call every time around loop() if connected to the WiFi
 // -------------------------------------------------------------------
 void mqtt_loop()
@@ -214,28 +272,26 @@ void mqtt_loop()
   Profile_Start(mqtt_loop);
 
   // Do we need to restart MQTT?
-  if(mqttRestartTime > 0 && millis() > mqttRestartTime) 
+  if (restartRequested)
   {
-    mqttRestartTime = 0;
+    restartRequested = false;
     if (mqttclient.connected()) {
       DBUGF("Disconnecting MQTT");
       mqttclient.disconnect();
     }
-    nextMqttReconnectAttempt = 0;
+    mqttRetry.armed = false;
   }
 
   if(config_mqtt_enabled())
   {
     if (!mqttclient.connected()) {
-      long now = millis();
-      // try and reconnect every x seconds
-      if (now > nextMqttReconnectAttempt) {
-        nextMqttReconnectAttempt = now + MQTT_CONNECT_TIMEOUT;
-        mqtt_connect(); // Attempt to reconnect
+      if (!Update.isRunning() && mqttRetry.take(millis(), MQTT_CONNECT_TIMEOUT)) {
+        mqtt_connect();
+        mqttRetry.last = millis(); // Even slow failures get a full retry interval.
       }
     } else {
       // if MQTT connected
-      mqttclient.loop();
+      if (mqttclient.loop() && !Update.isRunning()) wifiReport();
     }
   }
 
@@ -245,7 +301,7 @@ void mqtt_loop()
 void mqtt_restart()
 {
   // If connected disconnect MQTT to trigger re-connect with new details
-  mqttRestartTime = millis();
+  restartRequested = true;
 }
 
 bool mqtt_connected()

@@ -60,6 +60,7 @@ extern AsyncWebServer server;
 extern String currentfirmware;
 
 extern void web_server_setup();
+extern bool web_update_busy();
 extern void web_server_loop();
 
 extern void web_server_event(JsonDocument &event);

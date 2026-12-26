@@ -36,6 +36,10 @@
 #include "web_server_static.h"
 #include "app_config.h"
 #include "wifi.h"
+#include "upload_session.h"
+#include "web_scan.h"
+#include "firmware_image.h"
+#include "retry_timer.h"
 #include "mqtt.h"
 #include "input.h"
 #include "emoncms.h"
@@ -44,15 +48,18 @@
 #include <NTPClient.h>
 #include "espal.h"
 
-AsyncWebServer server(80); // Create class for Web server
+AsyncWebServer server(80);          // Create class for Web server
+#ifndef EMONESP_4MB
 AsyncWebSocket ws("/ws");
 AsyncWebSocket wsDebug("/debug/console");
 AsyncWebSocket wsEmonTx("/emontx/console");
+#endif
 StaticFileWebHandler staticFile;
 
+#ifndef EMONESP_4MB
 StreamSpyReader emonTxBuffer;
 StreamSpyReader debugBuffer;
-
+#endif
 bool enableCors = true;
 
 // Event timeouts
@@ -77,50 +84,9 @@ const char _CONTENT_TYPE_SVG[] PROGMEM = "image/svg+xml";
 #define ESCAPEQUOTE(A) TEXTIFY(A)
 String currentfirmware = ESCAPEQUOTE(BUILD_TAG);
 
-void dumpRequest(AsyncWebServerRequest *request)
-{
-  DEBUG_PORT.print((request->method() == HTTP_GET) ? F("GET") : (request->method() == HTTP_POST)  ? F("POST")
-                                                            : (request->method() == HTTP_DELETE)  ? F("DELETE")
-                                                            : (request->method() == HTTP_PUT)     ? F("PUT")
-                                                            : (request->method() == HTTP_PATCH)   ? F("PATCH")
-                                                            : (request->method() == HTTP_HEAD)    ? F("HEAD")
-                                                            : (request->method() == HTTP_OPTIONS) ? F("OPTIONS")
-                                                                                                  : F("UNKNOWN"));
-  DEBUG_PORT.printf_P(PSTR(" http://%s%s\n"), request->host().c_str(), request->url().c_str());
-
-#ifdef ENABLE_DEBUG
-  if (request->contentLength())
-  {
-    DBUGF("_CONTENT_TYPE: %s", request->contentType().c_str());
-    DBUGF("_CONTENT_LENGTH: %u", request->contentLength());
-  }
-
-  int headers = request->headers();
-  int i;
-  for (i = 0; i < headers; i++)
-  {
-    AsyncWebHeader *h = request->getHeader(i);
-    DBUGF("_HEADER[%s]: %s", h->name().c_str(), h->value().c_str());
-  }
-
-  int params = request->params();
-  for (i = 0; i < params; i++)
-  {
-    AsyncWebParameter *p = request->getParam(i);
-    if (p->isFile())
-    {
-      DBUGF("_FILE[%s]: %s, size: %u", p->name().c_str(), p->value().c_str(), p->size());
-    }
-    else if (p->isPost())
-    {
-      DBUGF("_POST[%s]: %s", p->name().c_str(), p->value().c_str());
-    }
-    else
-    {
-      DBUGF("_GET[%s]: %s", p->name().c_str(), p->value().c_str());
-    }
-  }
-#endif
+void dumpRequest(AsyncWebServerRequest *request) {
+  // Headers, query strings and form values can contain credentials.
+  DBUGF("HTTP method %u", unsigned(request->method()));
 }
 
 // -------------------------------------------------------------------
@@ -164,84 +130,13 @@ bool isPositive(AsyncWebServerRequest *request, const char *param)
 }
 
 // -------------------------------------------------------------------
-// Wifi scan /scan not currently used
-// url: /scan
-//
-// First request will return 0 results unless you start scan from somewhere else (loop/setup)
-// Do not request more often than 3-5 seconds
-// -------------------------------------------------------------------
-void handleScan(AsyncWebServerRequest *request)
-{
+// The browser polls this route. Never keep a request alive during a scan.
+void handleScan(AsyncWebServerRequest *request) {
   AsyncResponseStream *response;
-  if (false == requestPreProcess(request, response, CONTENT_TYPE_JSON))
-  {
-    return;
-  }
-
-#ifndef ENABLE_ASYNC_WIFI_SCAN
-  String json = "[";
-  int n = WiFi.scanComplete();
-  if (n == -2)
-  {
-    WiFi.scanNetworks(true, false);
-  }
-  else if (n)
-  {
-    for (int i = 0; i < n; ++i)
-    {
-      if (i)
-        json += ",";
-      json += "{";
-      json += "\"rssi\":" + String(WiFi.RSSI(i));
-      json += ",\"ssid\":\"" + WiFi.SSID(i) + "\"";
-      json += ",\"bssid\":\"" + WiFi.BSSIDstr(i) + "\"";
-      json += ",\"channel\":" + String(WiFi.channel(i));
-      json += ",\"secure\":" + String(WiFi.encryptionType(i));
-      json += ",\"hidden\":" + String(WiFi.isHidden(i) ? "true" : "false");
-      json += "}";
-    }
-    WiFi.scanDelete();
-    if (WiFi.scanComplete() == -2)
-    {
-      WiFi.scanNetworks(true);
-    }
-  }
-  json += "]";
-  response->print(json);
+  if (!requestPreProcess(request, response, CONTENT_TYPE_JSON)) return;
+  if (wifi_web_scan_allowed()) web_scan_respond(*response);
+  else response->print(F("[]"));
   request->send(response);
-#else // ENABLE_ASYNC_WIFI_SCAN
-  // Async WiFi scan need the Git version of the ESP8266 core
-  if (WIFI_SCAN_RUNNING == WiFi.scanComplete())
-  {
-    response->setCode(500);
-    response->setContentType(CONTENT_TYPE_TEXT);
-    response->print(F("Busy"));
-    request->send(response);
-    return;
-  }
-
-  DBUGF("Starting WiFi scan");
-  WiFi.scanNetworksAsync([request, response](int networksFound)
-                         {
-    DBUGF("%d networks found", networksFound);
-    String json = "[";
-    for (int i = 0; i < networksFound; ++i) {
-      if(i) json += ",";
-      json += "{";
-      json += "\"rssi\":"+String(WiFi.RSSI(i));
-      json += ",\"ssid\":\""+WiFi.SSID(i)+"\"";
-      json += ",\"bssid\":\""+WiFi.BSSIDstr(i)+"\"";
-      json += ",\"channel\":"+String(WiFi.channel(i));
-      json += ",\"secure\":"+String(WiFi.encryptionType(i));
-      json += ",\"hidden\":"+String(WiFi.isHidden(i)?"true":"false");
-      json += "}";
-    }
-    WiFi.scanDelete();
-    json += "]";
-    response->print(json);
-    request->send(response); },
-                         false);
-#endif
 }
 
 // -------------------------------------------------------------------
@@ -261,11 +156,11 @@ void handleAPOff(AsyncWebServerRequest *request)
   request->send(response);
 
   DBUGLN(F("Turning AP Off"));
-  apOffTime = millis() + 1000;
+  apOffTime = scheduleAfter(millis(), 1000);
 }
 
 // -------------------------------------------------------------------
-// Save selected network to EEPROM and attempt connection
+// Trial network settings before saving to EEPROM
 // url: /savenetwork
 // -------------------------------------------------------------------
 void handleSaveNetwork(AsyncWebServerRequest *request)
@@ -279,18 +174,14 @@ void handleSaveNetwork(AsyncWebServerRequest *request)
   String qsid = request->arg(F("ssid"));
   String qpass = request->arg(F("pass"));
 
-  if (!qsid.isEmpty())
-  {
-    config_save_wifi(qsid, qpass);
+  if (request->hasArg(F("pass")) && wifi_stage_credentials(qsid, qpass)) {
 
     response->setCode(200);
-    response->print(F("saved"));
-    wifiRestartTime = millis() + 2000;
-  }
-  else
-  {
+    response->print(F("Trying network"));
+    wifiRestartTime = scheduleAfter(millis(), 2000);
+  } else {
     response->setCode(400);
-    response->print(F("No SSID"));
+    response->print(F("Invalid network settings or busy"));
   }
 
   request->send(response);
@@ -315,17 +206,8 @@ void handleSaveEmoncms(AsyncWebServerRequest *request)
                       request->arg(F("apikey")),
                       request->arg(F("fingerprint")));
 
-  char tmpStr[200];
-  snprintf_P(tmpStr, sizeof(tmpStr), PSTR("Saved: %s %s %s %s %s"),
-             emoncms_server.c_str(),
-             emoncms_path.c_str(),
-             emoncms_node.c_str(),
-             emoncms_apikey.c_str(),
-             emoncms_fingerprint.c_str());
-  DBUGLN(tmpStr);
-
   response->setCode(200);
-  response->print(tmpStr);
+  response->print(F("saved"));
   request->send(response);
 }
 
@@ -357,13 +239,8 @@ void handleSaveMqtt(AsyncWebServerRequest *request)
                    request->arg(F("user")),
                    request->arg(F("pass")));
 
-  char tmpStr[200];
-  snprintf_P(tmpStr, sizeof(tmpStr), PSTR("Saved: %s %d %s %s %s %s"), mqtt_server.c_str(), port,
-             mqtt_topic.c_str(), mqtt_feed_prefix.c_str(), mqtt_user.c_str(), mqtt_pass.c_str());
-  DBUGLN(tmpStr);
-
   response->setCode(200);
-  response->print(tmpStr);
+  response->print(F("saved"));
   request->send(response);
 
   // If connected disconnect MQTT to trigger re-connect with new details
@@ -535,6 +412,15 @@ void handleStatus(AsyncWebServerRequest *request)
   doc[F("wifi_client_connected")] = (int)wifi_client_connected();
   doc[F("net_connected")] = (int)wifi_client_connected();
   doc[F("srssi")] = WiFi.RSSI();
+  doc[F("wifi_uptime")] = wifi_uptime;
+  doc[F("wifi_reconnects")] = wifi_reconnects;
+  doc[F("wifi_disconnect_reason")] = wifi_last_reason;
+  if (WiFi.isConnected()) {
+    char bssid[18];
+    wifi_bssid(bssid);
+    doc[F("wifi_bssid")] = bssid;
+    doc[F("wifi_channel")] = WiFi.channel();
+  }
   doc[F("ipaddress")] = ipaddress;
 
   doc[F("emoncms_connected")] = (int)emoncms_connected;
@@ -544,6 +430,17 @@ void handleStatus(AsyncWebServerRequest *request)
   doc[F("mqtt_connected")] = (int)mqtt_connected();
 
   doc[F("free_heap")] = ESPAL.getFreeHeap();
+  doc[F("max_free_block")] = ESP.getMaxFreeBlockSize();
+  doc[F("heap_fragmentation")] = ESP.getHeapFragmentation();
+  doc[F("input_frames")] = input_frames;
+  if (input_frames) doc[F("input_age_s")] = (millis() - last_input_ms) / 1000UL;
+  doc[F("reset_reason")] = ESP.getResetReason();
+  doc[F("version")] = currentfirmware;
+  static const uint32_t sketchSize = ESP.getSketchSize();
+  doc[F("sketch_bytes")] = sketchSize;
+  static const uint32_t freeSpace = ESP.getFreeSketchSpace();
+  doc[F("ota_space")] = freeSpace;
+  doc[F("flash_bytes")] = ESP.getFlashChipRealSize();
   doc[F("time")] = getTime();
   doc[F("ctrl_mode")] = ctrl_mode;
   doc[F("ctrl_state")] = ctrl_state;
@@ -590,31 +487,21 @@ void handleConfigPost(AsyncWebServerRequest *request)
     return;
   }
 
-  if (request->_tempObject)
-  {
-    String *body = (String *)request->_tempObject;
-
-    if (config_deserialize(*body))
-    {
-      config_commit();
-      response->setCode(200);
-      response->print(F("{\"msg\":\"done\"}"));
-    }
-    else
-    {
-      response->setCode(400);
-      response->print(F("{\"msg\":\"Could not parse JSON\"}"));
-    }
-
-    delete body;
-    request->_tempObject = NULL;
-  }
-  else
-  {
+  char *body = static_cast<char *>(request->_tempObject);
+  DynamicJsonDocument doc(JSON_OBJECT_SIZE(32) + 1024);
+  if (!body || deserializeJson(doc, body) || !doc.is<JsonObject>()) {
     response->setCode(400);
-    response->print(F("{\"msg\":\"No Body\"}"));
+    response->print(F("{\"msg\":\"Invalid config JSON\"}"));
+  } else if (doc.containsKey("ssid") || doc.containsKey("pass") ||
+             doc.containsKey("ws") || doc.containsKey("wp")) {
+    response->setCode(400);
+    response->print(F("{\"msg\":\"Use /savenetwork for Wi-Fi credentials\"}"));
+  } else {
+    config_deserialize(doc);
+    config_commit();
+    response->setCode(200);
+    response->print(F("{\"msg\":\"done\"}"));
   }
-
   request->send(response);
 }
 
@@ -637,7 +524,7 @@ void handleRst(AsyncWebServerRequest *request)
   response->print(F("1"));
   request->send(response);
 
-  systemRebootTime = millis() + 1000;
+  systemRebootTime = scheduleAfter(millis(), 1000);
 }
 
 // -------------------------------------------------------------------
@@ -656,7 +543,7 @@ void handleRestart(AsyncWebServerRequest *request)
   response->print(F("1"));
   request->send(response);
 
-  systemRestartTime = millis() + 1000;
+  systemRestartTime = scheduleAfter(millis(), 1000);
 }
 
 // -------------------------------------------------------------------
@@ -767,75 +654,100 @@ void handleUpdateGet(AsyncWebServerRequest *request)
 
   response->setCode(200);
   response->print(
-      F("<html><form method='POST' action='/update' enctype='multipart/form-data'>"
+    F("<html><form method='POST' action='/upload' enctype='multipart/form-data'>"
         "<input type='file' name='firmware'> "
         "<input type='submit' value='Update'>"
         "</form></html>"));
   request->send(response);
 }
 
-void handleUpdatePost(AsyncWebServerRequest *request)
-{
-  bool shouldReboot = !Update.hasError();
-  AsyncWebServerResponse *response = request->beginResponse(200, CONTENT_TYPE_TEXT, shouldReboot ? "OK" : "FAIL");
-  response->addHeader("Connection", "close");
-  request->send(response);
+static UploadSession upload;
+static FirmwareImage image;
+static WiFiSleepType_t previousSleep;
 
-  if (shouldReboot)
-  {
-    systemRestartTime = millis() + 1000;
-  }
+bool web_update_busy() {
+  return upload.owner || Update.isRunning() || systemRestartTime || systemRebootTime;
 }
 
-extern "C" uint32_t _SPIFFS_start;
-extern "C" uint32_t _SPIFFS_end;
+// The parser adds each completed file to params before the next file starts.
+// This survives session cancellation, including the idle timeout.
+static unsigned uploadedFiles(AsyncWebServerRequest *request) {
+  unsigned files = 0;
+  for (size_t i = 0; i < request->params(); ++i)
+    if (request->getParam(i)->isFile()) ++files;
+  return files;
+}
 
-void handleUpdateUpload(AsyncWebServerRequest *request, String filename, size_t index, uint8_t *data, size_t len, bool final)
-{
-  if (!index)
-  {
-    dumpRequest(request);
+static void restoreUpdater() {
+  Update.runAsync(false);
+  WiFi.setSleepMode(previousSleep);
+}
 
-    DBUGF("Update Start: %s", filename.c_str());
+static bool uploadAuthorized(AsyncWebServerRequest *request) {
+  return !www_username.length() ||
+         request->authenticate(www_username.c_str(), www_password.c_str());
+}
 
-    DBUGVAR(data[0]);
-    // int command = data[0] == 0xE9 ? U_FLASH : U_SPIFFS;
-    int command = U_FLASH;
-    size_t updateSize = U_FLASH == command ? (ESP.getFreeSketchSpace() - 0x1000) & 0xFFFFF000 : ((size_t)&_SPIFFS_end - (size_t)&_SPIFFS_start);
+static void cancelUpload() {
+  upload = UploadSession();
+  if (Update.isRunning()) Update.end(false);
+  restoreUpdater();
+}
 
-    DBUGVAR(command);
-    DBUGVAR(updateSize);
+void handleUpdatePost(AsyncWebServerRequest *request) {
+  if (!uploadAuthorized(request)) {
+    if (upload.owner == request) cancelUpload();
+    request->requestAuthentication(node_name.c_str());
+    return;
+  }
+  bool success = false;
+  if (upload.owner == request) {
+    if (image.valid() && uploadedFiles(request) == 1 && upload.canCommit(request, millis()) && Update.isRunning() && !Update.hasError()) {
+      // Only commit after the multipart request itself has finished.
+      upload = UploadSession();
+      success = Update.end(true);
+      if (!success) restoreUpdater();
+    } else {
+      cancelUpload();
+    }
+  }
+  auto *response = request->beginResponse(success ? 200 : 400, CONTENT_TYPE_TEXT,
+                                          success ? "OK" : "FAIL");
+  response->addHeader("Connection", "close");
+  request->send(response);
+  if (success) systemRestartTime = scheduleAfter(millis(), 1000);
+}
 
+void handleUpdateUpload(AsyncWebServerRequest *request, String filename, size_t index,
+                        uint8_t *data, size_t len, bool final) {
+  if (!index && !upload.owner) {
+    if (!len || web_update_busy() || uploadedFiles(request) || !uploadAuthorized(request)) return;
+    if (wifiRestartTime || web_scan_running() || wifi_busy_for_upload() ||
+        ESP.getFreeHeap() < 14000 || ESP.getMaxFreeBlockSize() < 6144) return;
+    size_t space = ESP.getFreeSketchSpace();
+    if (space <= 0x1000) return;
+    previousSleep = WiFi.getSleepMode();
     Update.runAsync(true);
-    if (!Update.begin(updateSize, command))
-    {
-#ifdef ENABLE_DEBUG
-      Update.printError(DEBUG_PORT);
-#endif
+    if (!Update.begin((space - 0x1000) & 0xFFFFF000, U_FLASH)) {
+      restoreUpdater();
+      return;
     }
+    image.reset();
+    upload.owner = request;
+    upload.lastWrite = millis();
+    request->onDisconnect([request]() {
+      if (upload.owner == request) cancelUpload();
+    });
   }
-  if (!Update.hasError())
-  {
-    if (Update.write(data, len) != len)
-    {
-#ifdef ENABLE_DEBUG
-      Update.printError(DEBUG_PORT);
-#endif
-    }
+  if (upload.owner != request) return;
+  if (upload.expired(millis()) || !upload.accepts(request, index, len, Update.size()) ||
+      !image.write(data, len) || (len && Update.write(data, len) != len) || Update.hasError()) {
+    cancelUpload();
+    return;
   }
-  if (final)
-  {
-    if (Update.end(true))
-    {
-      DBUGF("Update Success: %uB\n", index + len);
-    }
-    else
-    {
-#ifdef ENABLE_DEBUG
-      Update.printError(DEBUG_PORT);
-#endif
-    }
-  }
+  upload.received += len;
+  upload.lastWrite = millis();
+  upload.complete = final;
 }
 
 void handleDescribe(AsyncWebServerRequest *request)
@@ -915,24 +827,16 @@ void handleNotFound(AsyncWebServerRequest *request)
 
 void handleBody(AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total)
 {
-  if (!index)
-  {
-    DBUGF("BodyStart: %u", total);
-    request->_tempObject = new String();
-  }
-  String *body = (String *)request->_tempObject;
-  DBUGF("%.*s", len, (const char *)data);
-  body->concat((const char *)data, len);
-  if (index + len == total)
-  {
-    DBUGF("BodyEnd: %u", total);
-  }
+  // ESPAsyncWebServer owns _tempObject and frees it even on disconnect.
+  if (!total || total > 4096 || index > total || len > total - index) return;
+  if (!index && !request->_tempObject) request->_tempObject = calloc(total + 1, 1);
+  if (request->_tempObject)
+    memcpy(static_cast<char *>(request->_tempObject) + index, data, len);
 }
 
-void onWsEvent(AsyncWebSocket *server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len)
-{
-  if (type == WS_EVT_CONNECT)
-  {
+#ifndef EMONESP_4MB
+void onWsEvent(AsyncWebSocket * server, AsyncWebSocketClient *client, AwsEventType type, void *arg, uint8_t *data, size_t len) {
+  if(type == WS_EVT_CONNECT) {
     DBUGF("ws[%s][%u] connect", server->url(), client->id());
     client->ping();
   }
@@ -984,9 +888,11 @@ void streamBuffer(StreamSpyReader &buffer, AsyncWebSocket &client)
     buffer.readBuffer(len);
   }
 }
-
-void web_server_setup()
+#endif
+void
+web_server_setup()
 {
+#ifndef EMONESP_4MB
   // Add the Web Socket server
   ws.onEvent(onWsEvent);
   wsEmonTx.onEvent(onEmonTxEvent);
@@ -994,6 +900,7 @@ void web_server_setup()
   server.addHandler(&ws);
   server.addHandler(&wsDebug);
   server.addHandler(&wsEmonTx);
+#endif
   server.addHandler(&staticFile);
 
   // Handle status updates
@@ -1029,6 +936,7 @@ void web_server_setup()
   server.on("/firmware", handleUpdateCheck);
   server.on("/update", handleUpdate);
 
+#ifndef EMONESP_4MB
   // Remote debug consoles
   server.on("/debug", [](AsyncWebServerRequest *request)
             { handleDebug(request, SerialDebug); });
@@ -1037,9 +945,9 @@ void web_server_setup()
   server.on("/emontx", [](AsyncWebServerRequest *request)
             { handleDebug(request, SerialEmonTx); });
   emonTxBuffer.attach(SerialEmonTx);
-
+#endif
   server.onNotFound(handleNotFound);
-  server.onRequestBody(handleBody);
+
 
   server.begin();
 
@@ -1049,53 +957,57 @@ void web_server_setup()
 void web_server_loop()
 {
   Profile_Start(web_server_loop);
+  if (upload.expired(millis())) cancelUpload();
+  if (Update.isRunning()) {
+    Profile_End(web_server_loop, 5);
+    return;
+  }
 
   // Do we need to restart the WiFi?
-  if (wifiRestartTime > 0 && millis() > wifiRestartTime)
-  {
+  if (timerDue(millis(), wifiRestartTime)) {
     wifiRestartTime = 0;
     wifi_restart();
   }
 
   // Do we need to restart MQTT?
-  if (mqttRestartTime > 0 && millis() > mqttRestartTime)
-  {
+  if (timerDue(millis(), mqttRestartTime)) {
     mqttRestartTime = 0;
     mqtt_restart();
   }
 
   // Do we need to turn off the access point?
-  if (apOffTime > 0 && millis() > apOffTime)
-  {
+  if (timerDue(millis(), apOffTime)) {
     apOffTime = 0;
     wifi_turn_off_ap();
   }
 
   // Do we need to restart the system?
-  if (systemRestartTime > 0 && millis() > systemRestartTime)
-  {
+  if (timerDue(millis(), systemRestartTime)) {
     systemRestartTime = 0;
     wifi_disconnect();
     ESP.restart();
   }
 
   // Do we need to reboot the system?
-  if (systemRebootTime > 0 && millis() > systemRebootTime)
-  {
+  if (timerDue(millis(), systemRebootTime)) {
     systemRebootTime = 0;
     wifi_disconnect();
     ESP.reset();
   }
 
+#ifndef EMONESP_4MB
   streamBuffer(debugBuffer, wsDebug);
   streamBuffer(emonTxBuffer, wsEmonTx);
-
+#endif
   Profile_End(web_server_loop, 5);
 }
 
 void web_server_event(JsonDocument &event)
 {
+#ifndef EMONESP_4MB
   String json;
   serializeJson(event, json);
   ws.textAll(json);
+#endif
+
 }

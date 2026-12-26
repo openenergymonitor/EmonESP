@@ -43,6 +43,7 @@
 
 void ota_setup()
 {
+#ifndef EMONESP_4MB
   // Start local OTA update server
   ArduinoOTA.setHostname(node_name.c_str());
   ArduinoOTA.begin();
@@ -50,14 +51,17 @@ void ota_setup()
   ArduinoOTA.onProgress([](unsigned int pos, unsigned int size) {
     static int state = LOW;
     state = !state;
-    digitalWrite(WIFI_LED, state);
+    wifi_led_write(state);
   });
   #endif
+#endif
 }
 
 void ota_loop()
 {
+#ifndef EMONESP_4MB
   ArduinoOTA.handle();
+#endif
 }
 
 String ota_get_latest_version()
